@@ -124,11 +124,32 @@ extern "C" {
     fn kill(pid: i32, sig: i32) -> i32;
 }
 
+// Whether `pid` is still the login shell itself. For a single command the
+// shell replaces itself with it, so the leader is e.g. `npm`.
+#[cfg(unix)]
+fn is_login_shell(pid: u32) -> bool {
+    let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".to_string());
+    let Ok(out) = Command::new("ps").args(["-o", "comm=", "-p", &pid.to_string()]).output() else {
+        return false;
+    };
+    let running = String::from_utf8_lossy(&out.stdout);
+    Path::new(running.trim().trim_start_matches('-')).file_name() == Path::new(&shell).file_name()
+}
+
 fn kill_tree(pid: u32) {
     #[cfg(unix)]
-    // A negative pid signals the whole process group (SIGTERM = 15).
-    unsafe {
-        kill(-(pid as i32), 15);
+    {
+        // Interactive shells ignore SIGTERM, so stopping `a; b` during `a`
+        // would go on to run `b`. Hang the shell up (SIGHUP = 1) first. Only
+        // the shell: real commands get SIGTERM alone, so they can clean up.
+        let hang_up = is_login_shell(pid);
+        unsafe {
+            if hang_up {
+                kill(pid as i32, 1);
+            }
+            // A negative pid signals the whole process group (SIGTERM = 15).
+            kill(-(pid as i32), 15);
+        }
     }
     #[cfg(windows)]
     let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).output();
@@ -195,11 +216,15 @@ pub fn stop_all(app: &AppHandle) {
 }
 
 #[tauri::command]
-pub fn stop_command(app: AppHandle, run_id: String) {
-    let pid = app.state::<Running>().0.lock().unwrap().get(&run_id).copied();
-    if let Some(pid) = pid {
-        kill_tree(pid);
-    }
+pub async fn stop_command(app: AppHandle, run_id: String) -> Result<(), String> {
+    crate::run_blocking(move || {
+        let pid = app.state::<Running>().0.lock().unwrap().get(&run_id).copied();
+        if let Some(pid) = pid {
+            kill_tree(pid);
+        }
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -270,6 +295,33 @@ mod tests {
 
         assert!(started.elapsed() < Duration::from_secs(5), "should stop promptly");
         assert_eq!(result, Ok(None), "killed by a signal, so no exit code");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stopping_a_command_list_does_not_run_the_rest() {
+        let (tx, rx) = mpsc::channel();
+        let (out_tx, out_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let out_tx = Mutex::new(out_tx);
+            execute(shell_command("echo first; sleep 30; echo second"), "/", |pid| tx.send(pid).unwrap(), &|_, t| {
+                let _ = out_tx.lock().unwrap().send(t);
+            })
+        });
+        let pid = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        // The user's rc files can take a while to load, so wait for the command itself.
+        let mut out = String::new();
+        while !out.contains("first") {
+            out += &out_rx.recv_timeout(Duration::from_secs(30)).expect("command started");
+        }
+
+        let started = Instant::now();
+        kill_tree(pid);
+        handle.join().unwrap().unwrap();
+        out.extend(out_rx.iter());
+
+        assert!(started.elapsed() < Duration::from_secs(5), "should stop promptly, took {:?}", started.elapsed());
+        assert!(!out.contains("second"), "carried on after stop: {out}");
     }
 
     #[test]

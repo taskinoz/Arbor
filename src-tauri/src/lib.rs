@@ -128,26 +128,32 @@ async fn get_repos(app_handle: tauri::AppHandle) -> Result<Vec<String>, String> 
     .await
 }
 
+// The repo's root for any folder inside it, so tracking a subfolder tracks the
+// repo, and symlinked paths don't add it twice.
+fn repo_root(path: &str) -> Result<String, String> {
+    let root = run_git_cmd(path, &["rev-parse", "--show-toplevel"])
+        .map_err(|e| format!("Not a valid Git repository: {}", e))?;
+    // Windows' canonical form (a `\\?\` prefix) isn't accepted by git or cmd.
+    if cfg!(windows) {
+        return Ok(root);
+    }
+    Path::new(&root)
+        .canonicalize()
+        .map(|p| p.to_string_lossy().to_string())
+        .map_err(|e| format!("Invalid path: {}", e))
+}
+
+// Returns the tracked repos, and the path this one was saved under.
 #[tauri::command]
-async fn add_repo(app_handle: tauri::AppHandle, path: String) -> Result<Vec<String>, String> {
+async fn add_repo(app_handle: tauri::AppHandle, path: String) -> Result<(Vec<String>, String), String> {
     run_blocking(move || {
-        // Verify it is a valid git repository
-        let _is_git = run_git_cmd(&path, &["rev-parse", "--show-toplevel"])
-            .map_err(|e| format!("Not a valid Git repository: {}", e))?;
-
-        // Canonicalize path to avoid duplicates
-        let canonical_path = Path::new(&path)
-            .canonicalize()
-            .map_err(|e| format!("Invalid path: {}", e))?
-            .to_string_lossy()
-            .to_string();
-
+        let root = repo_root(&path)?;
         let mut config = load_config(&app_handle)?;
-        if !config.repos.contains(&canonical_path) {
-            config.repos.push(canonical_path);
+        if !config.repos.contains(&root) {
+            config.repos.push(root.clone());
             save_config(&app_handle, &config)?;
         }
-        Ok(config.repos)
+        Ok((config.repos, root))
     })
     .await
 }
@@ -278,6 +284,20 @@ async fn get_worktrees(repo_path: String) -> Result<Vec<WorktreeInfo>, String> {
     run_blocking(move || get_worktrees_blocking(repo_path)).await
 }
 
+// The local branch a remote-tracking name like `origin/feature/x` stands for,
+// or None if `name` is a local branch (or nothing we know).
+fn local_name_of_remote_branch(repo_path: &str, name: &str) -> Option<String> {
+    let exists = |r: &str| run_git_cmd(repo_path, &["show-ref", "--verify", "--quiet", r]).is_ok();
+    if exists(&format!("refs/heads/{name}")) || !exists(&format!("refs/remotes/{name}")) {
+        return None;
+    }
+    run_git_cmd(repo_path, &["remote"])
+        .ok()?
+        .lines()
+        .find_map(|remote| name.strip_prefix(&format!("{remote}/")).map(String::from))
+}
+
+// Returns the branch that ended up checked out.
 #[tauri::command]
 async fn create_worktree(
     repo_path: String,
@@ -287,7 +307,7 @@ async fn create_worktree(
     base_branch: Option<String>,
     // Folder inside the repo (e.g. ".worktree") to hide from `git status`.
     exclude_dir: Option<String>,
-) -> Result<(), String> {
+) -> Result<String, String> {
     run_blocking(move || {
         let abs_path = if Path::new(&path).is_absolute() {
             PathBuf::from(&path)
@@ -298,6 +318,7 @@ async fn create_worktree(
 
         let path_str = abs_path.to_string_lossy().to_string();
 
+        let from_remote = if new_branch { None } else { local_name_of_remote_branch(&repo_path, &branch) };
         let mut args = vec!["worktree", "add", &path_str];
         if new_branch {
             // Without this, a branch started from `origin/develop` would track
@@ -310,6 +331,15 @@ async fn create_worktree(
                     args.push(base);
                 }
             }
+        } else if let Some(ref local) = from_remote {
+            // Given `origin/x`, git would check out a detached HEAD. Use the
+            // local x, creating it (tracking origin/x) if there isn't one.
+            let exists = run_git_cmd(&repo_path, &["show-ref", "--verify", "--quiet", &format!("refs/heads/{local}")]).is_ok();
+            if exists {
+                args.push(local);
+            } else {
+                args.extend(["--track", "-b", local.as_str(), branch.as_str()]);
+            }
         } else {
             args.push(&branch);
         }
@@ -319,7 +349,7 @@ async fn create_worktree(
             // Cosmetic: the worktree already exists, so don't fail the graft over it.
             let _ = files::add_git_excludes(&repo_path, &[format!("/{}/", dir.trim_matches('/'))]);
         }
-        Ok(())
+        Ok(from_remote.unwrap_or(branch))
     })
     .await
 }
@@ -359,9 +389,26 @@ async fn delete_branch(repo_path: String, branch: String, force: bool) -> Result
     .await
 }
 
+// Deletes a merged branch on the remote, but only if it's still at `merged_sha`
+// (what the PR merged). The remote does the comparison, so commits pushed
+// since the merge can't be lost, however stale our copy is.
 #[tauri::command]
-async fn delete_remote_branch(repo_path: String, remote: String, branch: String) -> Result<(), String> {
-    run_blocking(move || run_git_cmd(&repo_path, &["push", &remote, "--delete", &branch]).map(|_| ())).await
+async fn delete_remote_branch(repo_path: String, remote: String, branch: String, merged_sha: String) -> Result<(), String> {
+    run_blocking(move || {
+        // An empty value would mean something else to git.
+        if merged_sha.is_empty() {
+            return Err("don't know which commit was merged".to_string());
+        }
+        let lease = format!("--force-with-lease=refs/heads/{branch}:{merged_sha}");
+        run_git_cmd(&repo_path, &["push", &lease, &remote, "--delete", &branch]).map(|_| ()).map_err(|e| {
+            if e.contains("stale info") {
+                "it has commits newer than the merged pull request".to_string()
+            } else {
+                e
+            }
+        })
+    })
+    .await
 }
 
 // git refuses to remove (or prune) a locked worktree without a double --force,
@@ -388,13 +435,16 @@ async fn prune_worktrees(repo_path: String) -> Result<(), String> {
 #[tauri::command]
 async fn get_git_branches(repo_path: String) -> Result<Vec<String>, String> {
     run_blocking(move || {
-        let output = run_git_cmd(&repo_path, &["branch", "--all", "--format=%(refname:short)"])?;
-        let branches: Vec<String> = output
+        let output = run_git_cmd(&repo_path, &["for-each-ref", "--format=%(refname) %(symref)", "refs/heads", "refs/remotes"])?;
+        Ok(output
             .lines()
-            .map(|line| line.trim().to_string())
-            .filter(|line| !line.is_empty() && !line.contains("HEAD ->"))
-            .collect();
-        Ok(branches)
+            .filter_map(|line| {
+                let (name, symref) = line.split_once(' ').unwrap_or((line, ""));
+                // origin/HEAD only points at another branch.
+                name.strip_prefix("refs/heads/").or_else(|| name.strip_prefix("refs/remotes/").filter(|_| symref.is_empty()))
+            })
+            .map(String::from)
+            .collect())
     })
     .await
 }
@@ -424,13 +474,6 @@ async fn get_default_branch(repo_path: String) -> Result<Option<String>, String>
     .await
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
-struct SyncStatus {
-    ahead: usize,
-    behind: usize,
-    has_upstream: bool,
-}
-
 // Whether the worktree's checked-out branch tracks a remote branch of the same
 // name. A branch that tracks the branch it was created from (e.g. develop)
 // doesn't: pulling would merge develop in and `git push` refuses outright.
@@ -441,34 +484,6 @@ fn has_own_upstream(path: &str) -> bool {
     run_git_cmd(path, &["for-each-ref", "--format=%(upstream:remoteref)", &branch])
         .map(|remote_ref| remote_ref == branch)
         .unwrap_or(false)
-}
-
-#[tauri::command]
-async fn get_sync_status(path: String) -> Result<SyncStatus, String> {
-    run_blocking(move || {
-        if !has_own_upstream(&path) {
-            return Ok(SyncStatus {
-                ahead: 0,
-                behind: 0,
-                has_upstream: false,
-            });
-        }
-
-        let ahead = run_git_cmd(&path, &["rev-list", "--count", "@{u}..HEAD"])
-            .map(|s| s.parse::<usize>().unwrap_or(0))
-            .unwrap_or(0);
-
-        let behind = run_git_cmd(&path, &["rev-list", "--count", "HEAD..@{u}"])
-            .map(|s| s.parse::<usize>().unwrap_or(0))
-            .unwrap_or(0);
-
-        Ok(SyncStatus {
-            ahead,
-            behind,
-            has_upstream: true,
-        })
-    })
-    .await
 }
 
 #[tauri::command]
@@ -575,7 +590,6 @@ pub fn run() {
             commands::stop_command,
             get_git_branches,
             get_default_branch,
-            get_sync_status,
             git_fetch,
             git_pull,
             git_push,
@@ -624,10 +638,12 @@ mod tests {
         fs::create_dir_all(&repo).unwrap();
         git(&["init", "-q"]);
         git(&["commit", "-q", "--allow-empty", "-m", "init"]);
-        let (keep, gone) = (dir.join("keep"), dir.join("gone"));
+        let (keep, gone, gone2) = (dir.join("keep"), dir.join("gone"), dir.join("gone2"));
         git(&["worktree", "add", "-q", "-b", "keep", keep.to_str().unwrap()]);
         git(&["worktree", "add", "-q", "-b", "gone", gone.to_str().unwrap()]);
+        git(&["worktree", "add", "-q", "-b", "gone2", gone2.to_str().unwrap()]);
         fs::remove_dir_all(&gone).unwrap();
+        fs::remove_dir_all(&gone2).unwrap();
         tauri::async_runtime::block_on(set_worktree_locked(r.clone(), keep.to_str().unwrap().into(), true)).unwrap();
 
         let wts = get_worktrees_blocking(r.clone()).unwrap();
@@ -638,11 +654,65 @@ mod tests {
         assert!(find("gone").locked.is_none());
 
         assert!(tauri::async_runtime::block_on(delete_worktree(r.clone(), keep.to_str().unwrap().into(), true)).is_err(), "locked survives remove");
+        // Bulk remove clears missing ones individually, leaving unticked ones.
+        tauri::async_runtime::block_on(delete_worktree(r.clone(), gone2.to_str().unwrap().into(), false)).unwrap();
+        assert_eq!(get_worktrees_blocking(r.clone()).unwrap().len(), 3);
         tauri::async_runtime::block_on(prune_worktrees(r.clone())).unwrap();
         let wts = get_worktrees_blocking(r.clone()).unwrap();
         assert_eq!(wts.len(), 2, "missing one pruned, locked one kept");
         tauri::async_runtime::block_on(set_worktree_locked(r.clone(), keep.to_str().unwrap().into(), false)).unwrap();
         assert!(get_worktrees_blocking(r).unwrap()[1].locked.is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remote_branches_graft_locally_and_delete_only_if_unchanged() {
+        let dir = std::env::temp_dir().join(format!("arbor-remote-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let git = |cwd: &Path, args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(cwd)
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert!(ok, "git {args:?} failed");
+        };
+        git(&dir, &["init", "-q", "-b", "main", "seed"]);
+        let seed = dir.join("seed");
+        fs::create_dir_all(seed.join("sub")).unwrap();
+        fs::write(seed.join("sub/a"), "a").unwrap();
+        git(&seed, &["add", "."]);
+        git(&seed, &["commit", "-q", "-m", "init"]);
+        git(&seed, &["branch", "feature/x"]);
+        git(&dir, &["clone", "-q", "--bare", "seed", "origin.git"]);
+        git(&dir, &["clone", "-q", "origin.git", "repo"]);
+        let repo = dir.join("repo").to_str().unwrap().to_string();
+
+        assert_eq!(repo_root(&format!("{repo}/sub")), repo_root(&repo), "a subfolder tracks its repo");
+        let branches = tauri::async_runtime::block_on(get_git_branches(repo.clone())).unwrap();
+        assert_eq!(branches, ["main", "origin/feature/x", "origin/main"], "no origin/HEAD");
+
+        // Grafting origin/feature/x gives a local, tracking feature/x.
+        let wt = dir.join("wt").to_str().unwrap().to_string();
+        let made = tauri::async_runtime::block_on(create_worktree(repo.clone(), wt.clone(), "origin/feature/x".into(), false, None, None));
+        assert_eq!(made, Ok("feature/x".to_string()));
+        assert_eq!(run_git_cmd(&wt, &["symbolic-ref", "--short", "HEAD"]), Ok("feature/x".to_string()));
+        assert!(has_own_upstream(&wt));
+
+        // Someone pushes after the merge: the branch must survive.
+        let merged = run_git_cmd(&repo, &["rev-parse", "origin/feature/x"]).unwrap();
+        git(&seed, &["checkout", "-q", "feature/x"]);
+        git(&seed, &["commit", "-q", "--allow-empty", "-m", "after the merge"]);
+        git(&seed, &["push", "-q", "../origin.git", "feature/x"]);
+        let delete = |sha: String| tauri::async_runtime::block_on(delete_remote_branch(repo.clone(), "origin".into(), "feature/x".into(), sha));
+        assert!(delete(merged).unwrap_err().contains("newer than the merged"));
+        assert!(delete(String::new()).is_err());
+        let current = run_git_cmd(seed.to_str().unwrap(), &["rev-parse", "HEAD"]).unwrap();
+        assert_eq!(delete(current), Ok(()));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -712,8 +782,6 @@ mod tests {
 
         assert_eq!(status::local_branches(repo_s)["fix/thing"].upstream_remote, None, "not its own upstream");
         assert!(!has_own_upstream(&wt_s));
-        let sync = tauri::async_runtime::block_on(get_sync_status(wt_s.clone())).unwrap();
-        assert!(!sync.has_upstream, "no ahead/behind against develop");
         assert!(tauri::async_runtime::block_on(git_pull(wt_s.clone())).is_err(), "won't merge develop in");
 
         // Push publishes it under its own name and fixes the upstream.

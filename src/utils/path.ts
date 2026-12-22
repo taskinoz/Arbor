@@ -8,6 +8,9 @@ export function toDisplayPath(path: string, home: string | null): string {
   return path;
 }
 
+// "/x", or on Windows "C:/x" and "\\server".
+export const isAbsolutePath = (path: string) => /^(\/|\\\\|[a-zA-Z]:[\\/])/.test(path);
+
 export const DEFAULT_WORKTREE_DIR = '.worktree';
 
 // Where new worktrees are created. Relative dirs live inside the repo root
@@ -15,7 +18,7 @@ export const DEFAULT_WORKTREE_DIR = '.worktree';
 export function resolveWorktreeBase(repoPath: string, dir: string, home: string | null): string {
   const d = (dir.trim() || DEFAULT_WORKTREE_DIR).replace(/\/+$/, '');
   if (d === '~' || d.startsWith('~/')) return home ? `${home}${d.slice(1)}` : d;
-  if (d.startsWith('/')) return d;
+  if (isAbsolutePath(d)) return d;
   return `${repoPath}/${d.replace(/^\.\//, '')}`;
 }
 

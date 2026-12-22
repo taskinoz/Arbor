@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useMemo } from 'react';
 import { WorktreeInfo } from '../types';
 import { RefreshCw, Plus, Minus, Maximize2, Search, X, Trash2, Lock } from 'lucide-react';
 import { toDisplayPath } from '../utils/path';
@@ -308,64 +308,14 @@ export const TreeCanvas: React.FC<TreeCanvasProps> = ({
     return `${text.slice(0, maxLen - 1)}…`;
   };
 
-  // Only take over the whole area with a spinner when we have nothing to show yet.
-  // Once a tree has rendered, switching/refreshing worktrees dims it and overlays
-  // a spinner instead, so the view doesn't blank out and lose context.
-  if (isLoading && worktrees.length === 0) {
-    return (
-      <div className="canvas-container">
-        <div className="empty-state">
-          <RefreshCw className="empty-icon loading-spinner" size={48} />
-          <p className="empty-title">Reading git repository...</p>
-        </div>
-      </div>
-    );
-  }
+  // Read through a ref so a new callback on each App render doesn't redraw the tree.
+  const onSelectRef = useRef(onSelectWt);
+  onSelectRef.current = onSelectWt;
 
-  const hovered = hoverCard && worktrees.find((w) => w.path === hoverCard.path);
-
-  return (
-    <div className="canvas-container" ref={containerRef}>
-      {hovered && hoverCard && (
-        <HoverCard wt={hovered} statusClass={getStatusClass(hovered)} x={hoverCard.x} y={hoverCard.y} flip={hoverCard.flip} />
-      )}
-      {isLoading && (
-        <div className="canvas-loading-overlay">
-          <RefreshCw className="loading-spinner" size={28} />
-          <span>Refreshing worktrees...</span>
-        </div>
-      )}
-      {worktrees.length === 0 ? (
-        <div className="empty-state">
-          <p className="empty-title">No worktrees detected</p>
-          <p className="empty-desc">This shouldn't happen for a valid git repo. Make sure the repository exists.</p>
-        </div>
-      ) : (
-        <svg
-          ref={setSvgRef}
-          viewBox={viewBox}
-          className={`tree-svg ${isLoading ? 'is-loading' : ''} ${isPanning ? 'panning' : ''}`}
-          onMouseDown={handlePointerDown}
-          onDoubleClick={resetView}
-        >
-          {/* Definitions for SVG gradients and filters */}
-          <defs>
-            <filter id="glow" x="-150%" y="-150%" width="400%" height="400%">
-              <feGaussianBlur stdDeviation="4" result="blur" />
-              <feComposite in="SourceGraphic" in2="blur" operator="over" />
-            </filter>
-            <filter id="heavy-glow" x="-200%" y="-200%" width="500%" height="500%">
-              <feGaussianBlur stdDeviation="6" result="blur" />
-              <feComposite in="SourceGraphic" in2="blur" operator="over" />
-            </filter>
-          </defs>
-
-          {/* Pan/zoom group - everything below moves and scales together */}
-          <g transform={`translate(${view.x} ${view.y}) scale(${view.zoom})`}>
-
-          {/* Remounted (via key) only when a fresh tree appears after being
-              empty, so the trunk/branches/nodes draw themselves in once per
-              repo load instead of replaying on every minor refresh. */}
+  // Everything that pans and zooms. Kept between renders, so dragging only
+  // moves the group around it instead of redrawing every node.
+  const tree = useMemo(
+    () => (
           <g key={treeKey} className="tree-grow">
 
           {/* Main Trunk shadow/glow */}
@@ -430,7 +380,7 @@ export const TreeCanvas: React.FC<TreeCanvasProps> = ({
                 style={{ animationDelay: `${680 + i * 70}ms` }}
                 onClick={() => {
                   if (suppressClickRef.current) return;
-                  onSelectWt(b.wt, isLeft ? 'left' : 'right');
+                  onSelectRef.current(b.wt, isLeft ? 'left' : 'right');
                 }}
                 onMouseEnter={(e) => enterNode(b.wt.path, e)}
                 onMouseLeave={leaveNode}
@@ -496,7 +446,7 @@ export const TreeCanvas: React.FC<TreeCanvasProps> = ({
                 style={{ animationDelay: '300ms' }}
                 onClick={() => {
                   if (suppressClickRef.current) return;
-                  onSelectWt(mainWt, 'right');
+                  onSelectRef.current(mainWt, 'right');
                 }}
                 onMouseEnter={(e) => enterNode(mainWt.path, e)}
                 onMouseLeave={leaveNode}
@@ -555,6 +505,70 @@ export const TreeCanvas: React.FC<TreeCanvasProps> = ({
             );
           })()}
           </g>
+    ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [worktrees, selectedWt, hoveredWt, treeKey, treeLabel, homeDir, trimmedQuery, statusFilter, dateFilter, staleDays]
+  );
+
+  // Only take over the whole area with a spinner when we have nothing to show yet.
+  // Once a tree has rendered, switching/refreshing worktrees dims it and overlays
+  // a spinner instead, so the view doesn't blank out and lose context.
+  if (isLoading && worktrees.length === 0) {
+    return (
+      <div className="canvas-container">
+        <div className="empty-state">
+          <RefreshCw className="empty-icon loading-spinner" size={48} />
+          <p className="empty-title">Reading git repository...</p>
+        </div>
+      </div>
+    );
+  }
+
+  const hovered = hoverCard && worktrees.find((w) => w.path === hoverCard.path);
+
+  return (
+    <div className="canvas-container" ref={containerRef}>
+      {hovered && hoverCard && (
+        <HoverCard wt={hovered} statusClass={getStatusClass(hovered)} x={hoverCard.x} y={hoverCard.y} flip={hoverCard.flip} />
+      )}
+      {isLoading && (
+        <div className="canvas-loading-overlay">
+          <RefreshCw className="loading-spinner" size={28} />
+          <span>Refreshing worktrees...</span>
+        </div>
+      )}
+      {worktrees.length === 0 ? (
+        <div className="empty-state">
+          <p className="empty-title">No worktrees detected</p>
+          <p className="empty-desc">This shouldn't happen for a valid git repo. Make sure the repository exists.</p>
+        </div>
+      ) : (
+        <svg
+          ref={setSvgRef}
+          viewBox={viewBox}
+          className={`tree-svg ${isLoading ? 'is-loading' : ''} ${isPanning ? 'panning' : ''}`}
+          onMouseDown={handlePointerDown}
+          onDoubleClick={resetView}
+        >
+          {/* Definitions for SVG gradients and filters */}
+          <defs>
+            <filter id="glow" x="-150%" y="-150%" width="400%" height="400%">
+              <feGaussianBlur stdDeviation="4" result="blur" />
+              <feComposite in="SourceGraphic" in2="blur" operator="over" />
+            </filter>
+            <filter id="heavy-glow" x="-200%" y="-200%" width="500%" height="500%">
+              <feGaussianBlur stdDeviation="6" result="blur" />
+              <feComposite in="SourceGraphic" in2="blur" operator="over" />
+            </filter>
+          </defs>
+
+          {/* Pan/zoom group - everything below moves and scales together */}
+          <g transform={`translate(${view.x} ${view.y}) scale(${view.zoom})`}>
+
+          {/* Remounted (via key) only when a fresh tree appears after being
+              empty, so the trunk/branches/nodes draw themselves in once per
+              repo load instead of replaying on every minor refresh. */}
+          {tree}
           </g>
         </svg>
       )}

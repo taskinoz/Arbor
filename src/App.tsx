@@ -4,7 +4,7 @@ import { TreeCanvas } from './components/TreeCanvas';
 import { DetailsPanel } from './components/DetailsPanel';
 import { GraftModal } from './components/GraftModal';
 import { ApplyEntry, Editor, FileResult, RemoteInfo, WorktreeInfo } from './types';
-import { applyRemoteInfo } from './status';
+import { applyRemoteInfo, upstreams } from './status';
 import { useRuns } from './runs';
 import { RunsMenu } from './components/RunsMenu';
 import { SyncAllMenu } from './components/SyncAllMenu';
@@ -25,9 +25,18 @@ function App() {
   const [activeRepo, setActiveRepo] = useState<string | null>(null);
   // Local-only data from get_worktrees, refined by the background remote pass.
   const [localWorktrees, setLocalWorktrees] = useState<WorktreeInfo[]>([]);
-  const [remoteInfo, setRemoteInfo] = useState<{ repo: string; info: RemoteInfo } | null>(null);
+  const [remoteInfo, setRemoteInfo] = useState<{ repo: string; info: RemoteInfo; tracked: Set<string> } | null>(null);
   const [remoteLoading, setRemoteLoading] = useState(false);
   const remoteRequest = useRef(0);
+  const listRequest = useRef(0);
+  // The repo whose worktrees have arrived, to tell a first load from a refresh.
+  const loadedRepo = useRef<string | null>(null);
+  // A remote check is owed: set by a refresh that wants one, and kept if that
+  // refresh is overtaken by one that doesn't.
+  const remoteWanted = useRef(false);
+  // For async work that must notice the user has switched repo since.
+  const activeRepoRef = useRef(activeRepo);
+  activeRepoRef.current = activeRepo;
   const [selectedPath, setSelectedPath] = useState<string | null>(null);
   // The repo's default branch on GitHub, looked up once per repo.
   const [githubDefault, setGithubDefault] = useState<{ repo: string; name: string | null } | null>(null);
@@ -38,7 +47,7 @@ function App() {
   // A command to run in a worktree: the dialog is open (runTarget), or waiting
   // for the Graft dialog to close first (pendingRun).
   // runId shows an existing run; autoRun starts `command` when it opens.
-  type RunRequest = { path: string; label: string; command: string; autoRun?: boolean; runId?: string };
+  type RunRequest = { repoPath: string; path: string; label: string; command: string; autoRun?: boolean; runId?: string };
   const runs = useRuns();
   const [terminals, setTerminals] = useState<Editor[]>([]);
   const [runTarget, setRunTarget] = useState<RunRequest | null>(null);
@@ -116,7 +125,9 @@ function App() {
   const linkModes = { agent: settings.agentLinkMode, env: settings.envLinkMode };
 
   const worktrees = useMemo(
-    () => applyRemoteInfo(localWorktrees, remoteInfo && remoteInfo.repo === activeRepo ? remoteInfo.info : null),
+    () => remoteInfo && remoteInfo.repo === activeRepo
+        ? applyRemoteInfo(localWorktrees, remoteInfo.info, remoteInfo.tracked)
+        : localWorktrees,
     [localWorktrees, remoteInfo, activeRepo]
   );
   // Looked up by path so the details card follows refreshed data.
@@ -125,12 +136,12 @@ function App() {
 
   // The slow part (ls-remote + gh): runs after the tree is on screen, and is
   // dropped if a newer refresh or a repo switch has started since.
-  const loadRemoteInfo = async (repoPath: string) => {
+  const loadRemoteInfo = async (repoPath: string, tracked: Set<string>) => {
     const request = ++remoteRequest.current;
     setRemoteLoading(true);
     try {
       const info = await invoke<RemoteInfo>('get_remote_info', { repoPath });
-      if (request === remoteRequest.current) setRemoteInfo({ repo: repoPath, info });
+      if (request === remoteRequest.current) setRemoteInfo({ repo: repoPath, info, tracked });
     } catch (err) {
       console.error('Failed to load remote info:', err);
     } finally {
@@ -140,6 +151,7 @@ function App() {
 
   // Fetch worktrees whenever the active repository changes
   useEffect(() => {
+    loadedRepo.current = null;
     if (!activeRepo) {
       setLocalWorktrees([]);
       setSelectedWt(null);
@@ -151,7 +163,7 @@ function App() {
     setLocalWorktrees([]);
     setRemoteInfo(null);
     setSelectedWt(null);
-    loadWorktrees(activeRepo);
+    loadWorktrees(activeRepo, { remote: true });
     const repo = activeRepo;
     invoke<string | null>('get_default_branch', { repoPath: repo })
       .then((name) => setGithubDefault({ repo, name }))
@@ -159,53 +171,50 @@ function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeRepo]);
 
-  const loadWorktrees = async (repoPath: string, preserveSelection = false, selectBranch?: string) => {
+  // `remote` also re-checks GitHub in the background, which takes seconds, so
+  // leave it out for changes that are purely local. `select` picks the worktree
+  // to show; otherwise the current selection (or a closed card) is kept.
+  const loadWorktrees = async (
+    repoPath: string,
+    { remote, select }: { remote: boolean; select?: { path: string; branch: string } }
+  ) => {
+    // Finished work for a repo that's no longer on screen.
+    if (repoPath !== activeRepoRef.current) return;
+    const request = ++listRequest.current;
+    if (remote) remoteWanted.current = true;
     setIsLoadingWorktrees(true);
-    const previousSelectedPath = preserveSelection ? selectedWt?.path : null;
-    if (!preserveSelection) setSelectedWt(null);
     try {
       const list: WorktreeInfo[] = await invoke('get_worktrees', { repoPath });
+      if (request !== listRequest.current || repoPath !== activeRepoRef.current) return;
+      const firstLoad = loadedRepo.current !== repoPath;
+      loadedRepo.current = repoPath;
       setLocalWorktrees(list);
-      loadRemoteInfo(repoPath);
-      // Just grafted a branch - select the worktree for it regardless of
-      // whatever was selected before, so the new branch is front-and-center.
-      if (selectBranch) {
-        const grafted = list.find((w) => w.branch === selectBranch);
-        if (grafted) {
-          setSelectedWt(grafted);
-          return;
-        }
+      if (remoteWanted.current) {
+        remoteWanted.current = false;
+        loadRemoteInfo(repoPath, upstreams(list));
       }
-      // If we're refreshing in place (e.g. after a fetch/pull), keep the same
-      // worktree selected/open rather than jumping the popover to the root.
-      const stillSelected = previousSelectedPath
-        ? list.find((w) => w.path === previousSelectedPath)
-        : null;
-      if (stillSelected) {
-        setSelectedWt(stillSelected);
-        return;
-      }
-      // Select the main repository worktree by default if it exists
-      const main = list.find((w) => w.is_main);
-      if (main) {
-        setSelectedWt(main);
-      } else if (list.length > 0) {
-        setSelectedWt(list[0]);
-      }
+      const wanted = select && list.find((w) => w.path === select.path || w.branch === select.branch);
+      const main = list.find((w) => w.is_main) ?? list[0];
+      setSelectedPath((current) => {
+        if (wanted) return wanted.path;
+        if (current === null && !firstLoad) return null; // the card was closed
+        return list.some((w) => w.path === current) ? current : main?.path ?? null;
+      });
     } catch (err) {
+      if (request !== listRequest.current) return;
       console.error('Failed to load worktrees:', err);
       setLocalWorktrees([]);
     } finally {
-      setIsLoadingWorktrees(false);
+      if (request === listRequest.current) setIsLoadingWorktrees(false);
     }
   };
 
   // Open the command dialog once the Graft dialog (and any file report) is gone.
   useEffect(() => {
-    if (pendingRun && !showGraftModal && activeRepo) {
+    if (pendingRun && !showGraftModal) {
       const request = pendingRun;
       if (request.autoRun) {
-        runs.start(activeRepo, request.path, request.label, request.command).then((runId) => setRunTarget({ ...request, runId }));
+        runs.start(request.repoPath, request.path, request.label, request.command).then((runId) => setRunTarget({ ...request, runId }));
       } else {
         setRunTarget(request);
       }
@@ -213,12 +222,11 @@ function App() {
     }
   }, [pendingRun, showGraftModal]);
 
-  const rememberCommand = (command: string) => {
-    if (!activeRepo) return;
+  const rememberCommand = (repoPath: string, command: string) => {
     updateSettings({
       repoCommandHistory: {
         ...settings.repoCommandHistory,
-        [activeRepo]: [command, ...(settings.repoCommandHistory[activeRepo] ?? []).filter((c) => c !== command)].slice(0, 10),
+        [repoPath]: [command, ...(settings.repoCommandHistory[repoPath] ?? []).filter((c) => c !== command)].slice(0, 10),
       },
     });
   };
@@ -228,9 +236,10 @@ function App() {
   };
 
   const handleAddRepo = async (repoPath: string) => {
-    const list: string[] = await invoke('add_repo', { path: repoPath });
+    // It's saved under the repo's root, which may not be exactly what was typed.
+    const [list, root] = await invoke<[string[], string]>('add_repo', { path: repoPath });
     setRepos(list);
-    setActiveRepo(repoPath); // Switch to the newly added repo
+    setActiveRepo(root); // Switch to the newly added repo
   };
 
   const handleRemoveRepo = async (repoPath: string) => {
@@ -265,11 +274,8 @@ function App() {
   const handleDeleteWorktree = async (path: string, force: boolean) => {
     if (!activeRepo) return;
     await invoke('delete_worktree', { repoPath: activeRepo, worktreePath: path, force });
-    // Refresh worktree list. Preserve the current selection reference so the
-    // panel doesn't blink to "nothing selected" mid-refresh (the deleted
-    // worktree naturally won't be found afterwards, so it falls back to the
-    // main worktree once the new list arrives).
-    await loadWorktrees(activeRepo, true);
+    // The deleted worktree won't be in the new list, so this selects the main one.
+    await loadWorktrees(activeRepo, { remote: false });
   };
 
   const handleGraftSubmit = async (
@@ -281,7 +287,7 @@ function App() {
     command: string
   ): Promise<FileResult[]> => {
     if (!activeRepo) return [];
-    await invoke('create_worktree', {
+    const checkedOut = await invoke<string>('create_worktree', {
       repoPath: activeRepo,
       path,
       branch,
@@ -289,7 +295,7 @@ function App() {
       baseBranch,
       excludeDir: graftExcludeDir(),
     });
-    return finishGraft(path, branch, files, command);
+    return finishGraft(path, checkedOut, files, command);
   };
 
   // When worktrees live inside the repo, hide that folder from git status.
@@ -323,8 +329,8 @@ function App() {
       }
     }
     // Refresh worktree list and select the branch we just grafted
-    await loadWorktrees(activeRepo, false, branch);
-    if (command) setPendingRun({ path, label: branch, command, autoRun: true });
+    await loadWorktrees(activeRepo, { remote: true, select: { path, branch } });
+    if (command) setPendingRun({ repoPath: activeRepo, path, label: branch, command, autoRun: true });
     return results;
   };
 
@@ -374,10 +380,10 @@ function App() {
                 </span>
               </div>
               <div style={{ display: 'flex', gap: '12px', alignItems: 'center', marginTop: '4px' }}>
-                <SyncAllMenu repoPath={activeRepo} homeDir={homeDir} onDone={() => loadWorktrees(activeRepo, true)} />
+                <SyncAllMenu repoPath={activeRepo} homeDir={homeDir} onDone={() => loadWorktrees(activeRepo, { remote: true })} />
                 <RunsMenu
                   runs={Object.values(runs.runs)}
-                  onView={(run) => setRunTarget({ path: run.worktreePath, label: run.label, command: run.command, runId: run.id })}
+                  onView={(run) => setRunTarget({ repoPath: run.repoPath, path: run.worktreePath, label: run.label, command: run.command, runId: run.id })}
                   onStop={runs.stop}
                 />
                 {remoteLoading && !isLoadingWorktrees && (
@@ -389,7 +395,7 @@ function App() {
                   type="button"
                   className="btn-graft"
                   style={{ padding: '10px 20px', border: '1px solid rgba(255,255,255,0.08)' }}
-                  onClick={() => loadWorktrees(activeRepo, true)}
+                  onClick={() => loadWorktrees(activeRepo, { remote: true })}
                   disabled={isLoadingWorktrees}
                   title="Refresh Git Worktrees"
                 >
@@ -427,14 +433,17 @@ function App() {
 
             {/* Details Panel Drawer */}
             {selectedWt && (
+              <div className={`details-panel panel-${popupSide}`}>
+              {/* Keyed so nothing carries over between worktrees, above all an
+                  open delete confirmation. */}
               <DetailsPanel
+                key={selectedWt.path}
                 worktree={selectedWt}
                 repoPath={activeRepo}
                 baseBranch={
                   settings.repoDefaultBranch[activeRepo] ||
                   (githubDefault?.repo === activeRepo ? githubDefault.name : null)
                 }
-                side={popupSide}
                 homeDir={homeDir}
                 onClose={() => setSelectedWt(null)}
                 editorLabel={editor?.label ?? null}
@@ -442,19 +451,21 @@ function App() {
                 onAddFiles={hasUsableFiles(repoFiles) ? () => setFilesTarget(selectedWt) : undefined}
                 terminalLabel={terminal?.label ?? null}
                 onOpenInTerminal={handleOpenInTerminal}
-                onRunCommand={() => setRunTarget({ path: selectedWt.path, label: wtLabel(selectedWt), command: '' })}
+                onRunCommand={() => setRunTarget({ repoPath: activeRepo, path: selectedWt.path, label: wtLabel(selectedWt), command: '' })}
                 savedCommands={settings.repoCommands[activeRepo] ?? []}
                 runs={Object.values(runs.runs).filter((r) => r.worktreePath === selectedWt.path)}
                 onRunSaved={async (command) => {
                   const runId = await runs.start(activeRepo, selectedWt.path, wtLabel(selectedWt), command);
-                  setRunTarget({ path: selectedWt.path, label: wtLabel(selectedWt), command, runId });
+                  setRunTarget({ repoPath: activeRepo, path: selectedWt.path, label: wtLabel(selectedWt), command, runId });
                 }}
-                onViewRun={(run) => setRunTarget({ path: run.worktreePath, label: run.label, command: run.command, runId: run.id })}
+                onViewRun={(run) => setRunTarget({ repoPath: run.repoPath, path: run.worktreePath, label: run.label, command: run.command, runId: run.id })}
                 onStopRun={runs.stop}
                 onDismissRun={runs.dismiss}
                 onDeleteWorktree={handleDeleteWorktree}
-                onRefresh={() => loadWorktrees(activeRepo, true)}
+                remoteLoading={remoteLoading}
+                onRefresh={(remote) => loadWorktrees(activeRepo, { remote })}
               />
+              </div>
             )}
 
             {filesTarget && (
@@ -464,7 +475,7 @@ function App() {
                 files={repoFiles}
                 linkModes={linkModes}
                 exclude={settings.excludeFromGit}
-                onApplied={() => loadWorktrees(activeRepo, true)}
+                onApplied={() => loadWorktrees(activeRepo, { remote: false })}
                 onClose={() => setFilesTarget(null)}
               />
             )}
@@ -474,7 +485,7 @@ function App() {
                 repoPath={activeRepo}
                 worktrees={bulkRemove}
                 homeDir={homeDir}
-                onDone={() => loadWorktrees(activeRepo, true)}
+                onDone={() => loadWorktrees(activeRepo, { remote: true })}
                 onClose={() => setBulkRemove(null)}
               />
             )}
@@ -484,13 +495,13 @@ function App() {
                 key={runTarget.runId ?? runTarget.path}
                 runs={runs}
                 runId={runTarget.runId ?? null}
-                repoPath={activeRepo}
+                repoPath={runTarget.repoPath}
                 worktreePath={runTarget.path}
                 homeDir={homeDir}
                 label={runTarget.label}
                 initialCommand={runTarget.command}
-                history={settings.repoCommandHistory[activeRepo] ?? []}
-                onRan={rememberCommand}
+                history={settings.repoCommandHistory[runTarget.repoPath] ?? []}
+                onRan={(command) => rememberCommand(runTarget.repoPath, command)}
                 onClose={() => setRunTarget(null)}
               />
             )}
@@ -502,6 +513,7 @@ function App() {
                 homeDir={homeDir}
                 worktreeDir={settings.worktreeDir}
                 defaultBranch={settings.repoDefaultBranch[activeRepo]}
+                githubDefault={githubDefault?.repo === activeRepo ? githubDefault.name : null}
                 files={repoFiles}
                 setupCommand={settings.repoSetupCommand[activeRepo] ?? ''}
                 linkModes={linkModes}

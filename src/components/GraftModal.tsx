@@ -1,9 +1,9 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { X, Loader2, GitBranch, GitPullRequest } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { ApplyEntry, FileResult, LinkMode, RepoFiles } from '../types';
 import { FilePicker, FileResults, useFileSelection } from './FilePicker';
-import { toDisplayPath, resolveWorktreeBase, lastSegment } from '../utils/path';
+import { toDisplayPath, resolveWorktreeBase, lastSegment, isAbsolutePath } from '../utils/path';
 
 const BRANCH_PREFIX = 'feature/';
 
@@ -25,6 +25,8 @@ interface GraftModalProps {
   worktreeDir: string;
   // Per-repo base branch override; unset means use the repo's GitHub default.
   defaultBranch?: string;
+  // The repo's default branch on GitHub; null if unknown or still being looked up.
+  githubDefault: string | null;
   files: RepoFiles;
   // Command offered to run in the new worktree (the repo's saved one).
   setupCommand: string;
@@ -47,6 +49,7 @@ export const GraftModal: React.FC<GraftModalProps> = ({
   homeDir,
   worktreeDir,
   defaultBranch,
+  githubDefault,
   files,
   setupCommand,
   linkModes,
@@ -73,8 +76,7 @@ export const GraftModal: React.FC<GraftModalProps> = ({
   const [baseBranch, setBaseBranch] = useState('');
   const [existingBranch, setExistingBranch] = useState('');
 
-  const isAbsolutePath = path.trim().startsWith('/');
-  const fullPath = isAbsolutePath
+  const fullPath = isAbsolutePath(path.trim())
     ? path.trim()
     : `${resolveWorktreeBase(repoPath, worktreeDir, homeDir)}/${path.trim()}`;
   const previewPath = toDisplayPath(path.trim() ? fullPath : `${fullPath}[folder-name]`, homeDir);
@@ -86,25 +88,7 @@ export const GraftModal: React.FC<GraftModalProps> = ({
   useEffect(() => {
     const fetchBranches = async () => {
       try {
-        const [list, githubDefault] = await Promise.all([
-          invoke<string[]>('get_git_branches', { repoPath }),
-          defaultBranch
-            ? Promise.resolve(null)
-            : invoke<string | null>('get_default_branch', { repoPath }).catch(() => null),
-        ]);
-        setBranches(list);
-        if (list.length > 0) {
-          // Repo override, then GitHub's default, then main/master, then anything.
-          const find = (name?: string | null) =>
-            name ? list.find((b) => b === name) ?? list.find((b) => b === `origin/${name}`) : undefined;
-          const base =
-            find(defaultBranch) ??
-            find(githubDefault) ??
-            list.find((b) => ['main', 'master', 'origin/main', 'origin/master'].includes(b)) ??
-            list[0];
-          setBaseBranch(base);
-          setExistingBranch(base);
-        }
+        setBranches(await invoke<string[]>('get_git_branches', { repoPath }));
       } catch (err: any) {
         setError(err?.toString() || 'Failed to fetch branches');
       } finally {
@@ -112,7 +96,23 @@ export const GraftModal: React.FC<GraftModalProps> = ({
       }
     };
     fetchBranches();
-  }, [repoPath, defaultBranch]);
+  }, [repoPath]);
+
+  // Preselect the repo override, then GitHub's default, then main/master, then
+  // anything. GitHub's can arrive late, so never replace the user's own pick.
+  const picked = useRef(false);
+  useEffect(() => {
+    if (picked.current || branches.length === 0) return;
+    const find = (name?: string | null) =>
+      name ? branches.find((b) => b === name) ?? branches.find((b) => b === `origin/${name}`) : undefined;
+    const base =
+      find(defaultBranch) ??
+      find(githubDefault) ??
+      branches.find((b) => ['main', 'master', 'origin/main', 'origin/master'].includes(b)) ??
+      branches[0];
+    setBaseBranch(base);
+    setExistingBranch(base);
+  }, [branches, defaultBranch, githubDefault]);
 
   // Accepts a number, a PR URL, or a branch name (whatever `gh pr view` does).
   const lookUpPr = async () => {
@@ -360,7 +360,10 @@ export const GraftModal: React.FC<GraftModalProps> = ({
                     id="base-branch"
                     className="form-select"
                     value={baseBranch}
-                    onChange={(e) => setBaseBranch(e.target.value)}
+                    onChange={(e) => {
+                      picked.current = true;
+                      setBaseBranch(e.target.value);
+                    }}
                     disabled={submitting}
                   >
                     {branches.map((b) => (
@@ -386,7 +389,10 @@ export const GraftModal: React.FC<GraftModalProps> = ({
                     id="existing-branch"
                     className="form-select"
                     value={existingBranch}
-                    onChange={(e) => setExistingBranch(e.target.value)}
+                    onChange={(e) => {
+                      picked.current = true;
+                      setExistingBranch(e.target.value);
+                    }}
                     disabled={submitting}
                   >
                     {branches.map((b) => (

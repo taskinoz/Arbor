@@ -14,6 +14,8 @@ export interface PrInfo {
   url: string;
   review: 'APPROVED' | 'CHANGES_REQUESTED' | 'REVIEW_REQUIRED' | null;
   checks: 'passing' | 'failing' | 'pending' | null;
+  // The PR branch's last commit; for a merged PR, what was merged.
+  headSha: string;
 }
 
 // Result of the background `get_remote_info` pass.
@@ -42,14 +44,9 @@ export interface WorktreeInfo {
   locked: string | null;
   // The folder was deleted outside git; pruning forgets it.
   missing: boolean;
-  // Filled in from RemoteInfo: undefined while loading, null when there's no PR.
+  // Filled in from RemoteInfo: null when there's no PR, undefined when unknown
+  // (still loading, or gh couldn't answer).
   pr?: PrInfo | null;
-}
-
-export interface SyncStatus {
-  ahead: number;
-  behind: number;
-  has_upstream: boolean;
 }
 
 export type LinkMode = 'symlink' | 'copy';
@@ -94,6 +91,12 @@ export interface SyncResult {
   branch: string | null;
   outcome: 'pulled' | 'up_to_date' | 'skipped' | 'failed';
   message: string;
+}
+
+export interface SyncReport {
+  results: SyncResult[];
+  // Remotes that couldn't be fetched, when at least one other could.
+  warning: string | null;
 }
 
 export interface UpdateOutcome {

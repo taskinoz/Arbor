@@ -18,6 +18,37 @@ pub struct SyncResult {
     pub message: String,
 }
 
+#[derive(Serialize, Debug)]
+pub struct SyncReport {
+    pub results: Vec<SyncResult>,
+    // Remotes that couldn't be fetched, when at least one other could.
+    pub warning: Option<String>,
+}
+
+// Fetches each remote on its own, so one that's gone or unreachable doesn't
+// stop the rest. An error only if none could be fetched.
+fn fetch_remotes(repo_path: &str) -> Result<Option<String>, String> {
+    let listing = run_git_cmd(repo_path, &["remote"])?;
+    let remotes: Vec<&str> = listing
+        .lines()
+        // `git fetch --all` honours this too.
+        .filter(|r| {
+            run_git_cmd(repo_path, &["config", "--type=bool", "--get", &format!("remote.{r}.skipFetchAll")]).as_deref() != Ok("true")
+        })
+        .collect();
+    let failed: Vec<String> = remotes
+        .iter()
+        .filter_map(|r| run_git_cmd(repo_path, &["fetch", "--prune", "--quiet", r]).err().map(|e| format!("Couldn't fetch {r}: {e}")))
+        .collect();
+    if failed.is_empty() {
+        Ok(None)
+    } else if failed.len() == remotes.len() {
+        Err(failed.join("\n"))
+    } else {
+        Ok(Some(failed.join("\n")))
+    }
+}
+
 fn worktree_branches(repo_path: &str) -> Result<Vec<(String, Option<String>)>, String> {
     let listing = run_git_cmd(repo_path, &["worktree", "list", "--porcelain"])?;
     let mut out = Vec::new();
@@ -63,11 +94,11 @@ fn fast_forward(path: &str, branch: Option<&str>, upstream: Option<&status::Bran
 // of its own to push. Anything that would need a real merge is left alone
 // and reported.
 #[tauri::command]
-pub async fn sync_all(repo_path: String, pull: bool) -> Result<Vec<SyncResult>, String> {
+pub async fn sync_all(repo_path: String, pull: bool) -> Result<SyncReport, String> {
     run_blocking(move || {
-        run_git_cmd(&repo_path, &["fetch", "--all", "--prune", "--quiet"])?;
+        let warning = fetch_remotes(&repo_path)?;
         if !pull {
-            return Ok(vec![]);
+            return Ok(SyncReport { results: vec![], warning });
         }
         // Ahead/behind from the refs we just fetched.
         let branches = status::local_branches(&repo_path);
@@ -85,7 +116,7 @@ pub async fn sync_all(repo_path: String, pull: bool) -> Result<Vec<SyncResult>, 
                 .collect();
             handles.into_iter().filter_map(|h| h.join().ok()).collect()
         });
-        Ok(results)
+        Ok(SyncReport { results, warning })
     })
     .await
 }
@@ -234,7 +265,12 @@ mod tests {
         std::fs::write(dir.join("dirty/wip.txt"), "wip").unwrap();
         commit(&dir.join("diverged"), "local.txt", "local work");
 
-        let results = tauri::async_runtime::block_on(sync_all(repo.to_str().unwrap().into(), true)).unwrap();
+        // A dead second remote is reported but doesn't stop the sync.
+        git(&repo, &["remote", "add", "dead", "/nope/x.git"]);
+
+        let report = tauri::async_runtime::block_on(sync_all(repo.to_str().unwrap().into(), true)).unwrap();
+        assert!(report.warning.unwrap().starts_with("Couldn't fetch dead"));
+        let results = report.results;
         let outcome = |b: &str| results.iter().find(|r| r.branch.as_deref() == Some(b)).map(|r| r.outcome).unwrap();
         assert_eq!(outcome("behind"), "pulled");
         assert_eq!(outcome("dirty"), "skipped");

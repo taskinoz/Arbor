@@ -1,7 +1,7 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { openUrl } from '@tauri-apps/plugin-opener';
-import { WorktreeInfo, SyncStatus } from '../types';
+import { WorktreeInfo, } from '../types';
 import { toDisplayPath } from '../utils/path';
 import { formatBytes, timeAgo } from '../utils/time';
 import { PrBadges } from './PrBadges';
@@ -15,6 +15,7 @@ import {
   Trash2,
   AlertTriangle,
   Copy,
+  GitPullRequest,
   Lock,
   LockOpen,
   FolderX,
@@ -37,7 +38,6 @@ interface DetailsPanelProps {
   repoPath: string;
   // The repo's base branch (e.g. develop), for "update from base".
   baseBranch: string | null;
-  side: 'left' | 'right';
   homeDir: string | null;
   onClose: () => void;
   editorLabel: string | null;
@@ -54,7 +54,10 @@ interface DetailsPanelProps {
   onStopRun: (id: string) => void;
   onDismissRun: (id: string) => void;
   onDeleteWorktree: (path: string, force: boolean) => Promise<void>;
-  onRefresh: () => Promise<void>;
+  // The background remote/PR check is running.
+  remoteLoading: boolean;
+  // Reloads the tree; `remote` also re-checks GitHub, which is slow.
+  onRefresh: (remote: boolean) => Promise<void>;
 }
 
 const sizeCache = new Map<string, number>();
@@ -63,7 +66,6 @@ export const DetailsPanel: React.FC<DetailsPanelProps> = ({
   worktree,
   repoPath,
   baseBranch,
-  side,
   homeDir,
   onClose,
   editorLabel,
@@ -79,6 +81,7 @@ export const DetailsPanel: React.FC<DetailsPanelProps> = ({
   onStopRun,
   onDismissRun,
   onDeleteWorktree,
+  remoteLoading,
   onRefresh,
 }) => {
   const [showConfirm, setShowConfirm] = useState(false);
@@ -98,7 +101,7 @@ export const DetailsPanel: React.FC<DetailsPanelProps> = ({
     setTidyError(null);
     try {
       await invoke(command, { repoPath, ...args });
-      await onRefresh();
+      await onRefresh(false);
     } catch (err: any) {
       setTidyError(err?.toString() || 'Failed');
     } finally {
@@ -106,53 +109,30 @@ export const DetailsPanel: React.FC<DetailsPanelProps> = ({
     }
   };
 
-  // PR info comes from the background remote pass: undefined while it's
-  // still loading, null when the branch has no PR.
+  // PR info comes from the background remote pass: null when the branch has no
+  // PR, undefined while loading or when gh couldn't answer.
   const pr = worktree.pr;
-  const prLoading = pr === undefined && !!worktree.branch;
+  const prLoading = pr === undefined && !!worktree.branch && remoteLoading;
 
   // Size on disk is a full directory walk (node_modules can be huge), so it's
   // only calculated on request and remembered for the session.
   const [size, setSize] = useState<number | 'loading' | null>(() => sizeCache.get(worktree.path) ?? null);
-  useEffect(() => setSize(sizeCache.get(worktree.path) ?? null), [worktree.path]);
   const calculateSize = async () => {
     const path = worktree.path;
     setSize('loading');
     try {
       const bytes = await invoke<number>('get_dir_size', { path });
       sizeCache.set(path, bytes);
-      if (path === worktree.path) setSize(bytes);
+      setSize(bytes);
     } catch {
       setSize(null);
     }
   };
 
   // Remote sync state (fetch / pull / push), scoped to this specific worktree
-  const [syncStatus, setSyncStatus] = useState<SyncStatus | null>(null);
-  const [syncStatusLoading, setSyncStatusLoading] = useState(false);
   const [runningAction, setRunningAction] = useState<SyncAction>(null);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [syncMessage, setSyncMessage] = useState<string | null>(null);
-
-  const loadSyncStatus = async (path: string) => {
-    setSyncStatusLoading(true);
-    try {
-      const status: SyncStatus = await invoke('get_sync_status', { path });
-      setSyncStatus(status);
-    } catch (err) {
-      console.error('Failed to load sync status:', err);
-      setSyncStatus(null);
-    } finally {
-      setSyncStatusLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    setSyncError(null);
-    setSyncMessage(null);
-    loadSyncStatus(worktree.path);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [worktree.path]);
 
   const runSyncAction = async (action: Exclude<SyncAction, null>) => {
     if (runningAction) return; // A sync command is already running against this worktree
@@ -163,9 +143,8 @@ export const DetailsPanel: React.FC<DetailsPanelProps> = ({
       const command = action === 'fetch' ? 'git_fetch' : action === 'pull' ? 'git_pull' : 'git_push';
       const result: string = await invoke(command, { path: worktree.path });
       setSyncMessage(result || `${action} completed`);
-      await loadSyncStatus(worktree.path);
-      // Pull can change files/HEAD, so refresh the worktree list/status too
-      await onRefresh();
+      // New ahead/behind counts, and pull can change files/HEAD.
+      await onRefresh(true);
     } catch (err: any) {
       setSyncError(err?.toString() || `Failed to ${action}`);
     } finally {
@@ -204,7 +183,7 @@ export const DetailsPanel: React.FC<DetailsPanelProps> = ({
   };
 
   return (
-    <div className={`details-panel panel-${side}`}>
+    <>
       {deleting && (
         <div className="panel-deleting-overlay">
           <Loader2 size={28} className="loading-spinner" />
@@ -238,6 +217,18 @@ export const DetailsPanel: React.FC<DetailsPanelProps> = ({
               {branchCopied ? <Check size={14} style={{ color: 'var(--accent-green)' }} /> : <Copy size={14} />}
             </button>
           )}
+          {prLoading && <Loader2 size={13} className="loading-spinner" style={{ color: 'var(--text-muted)' }} />}
+          {pr && (
+            <button
+              type="button"
+              className="panel-close"
+              style={{ padding: '6px' }}
+              title={`Open pull request #${pr.number}`}
+              onClick={() => openUrl(pr.url)}
+            >
+              <GitPullRequest size={14} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -245,24 +236,24 @@ export const DetailsPanel: React.FC<DetailsPanelProps> = ({
       <div className="detail-row">
         <span className="detail-label">Remote Sync</span>
         <div className="sync-status-line">
-          {syncStatusLoading ? (
-            <span className="sync-status-text muted">Checking remote...</span>
-          ) : !syncStatus || !syncStatus.has_upstream ? (
+          {!worktree.upstream_remote ? (
             <span className="sync-status-text muted">No upstream branch</span>
-          ) : syncStatus.ahead === 0 && syncStatus.behind === 0 ? (
+          ) : worktree.remote_status === 'remote_gone' ? (
+            <span className="sync-status-text muted">Remote branch deleted</span>
+          ) : worktree.ahead === 0 && worktree.behind === 0 ? (
             <span className="sync-status-text up-to-date">
               <Check size={13} /> Up to date
             </span>
           ) : (
             <>
-              {syncStatus.behind > 0 && (
+              {worktree.behind > 0 && (
                 <span className="sync-pill behind">
-                  <ArrowDown size={12} /> {syncStatus.behind} to pull
+                  <ArrowDown size={12} /> {worktree.behind} to pull
                 </span>
               )}
-              {syncStatus.ahead > 0 && (
+              {worktree.ahead > 0 && (
                 <span className="sync-pill ahead">
-                  <ArrowUp size={12} /> {syncStatus.ahead} to push
+                  <ArrowUp size={12} /> {worktree.ahead} to push
                 </span>
               )}
             </>
@@ -327,7 +318,7 @@ export const DetailsPanel: React.FC<DetailsPanelProps> = ({
           worktree={worktree}
           base={baseBranch}
           onOpenInEditor={onOpenInEditor}
-          onChanged={onRefresh}
+          onChanged={() => onRefresh(false)}
         />
       )}
 
@@ -389,6 +380,8 @@ export const DetailsPanel: React.FC<DetailsPanelProps> = ({
             <button type="button" className="pr-link" onClick={() => openUrl(pr.url)} title="Open on GitHub">
               <PrBadges pr={pr} />
             </button>
+          ) : pr === undefined ? (
+            <span className="sync-status-text muted">Couldn't check (needs the GitHub CLI, signed in)</span>
           ) : (
             <span className="sync-status-text muted">No pull request</span>
           )}
@@ -654,6 +647,6 @@ export const DetailsPanel: React.FC<DetailsPanelProps> = ({
       </div>
       )}
       </div>
-    </div>
+    </>
   );
 };

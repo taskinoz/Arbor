@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { ChevronDown, Loader2, RefreshCcw, X } from 'lucide-react';
-import { SyncResult } from '../types';
+import { SyncReport, SyncResult } from '../types';
 import { toDisplayPath } from '../utils/path';
 
 interface Props {
@@ -41,8 +41,9 @@ export const SyncAllMenu: React.FC<Props> = ({ repoPath, homeDir, onDone }) => {
     setBusy(pull ? 'pull' : 'fetch');
     setError(null);
     try {
-      const res = await invoke<SyncResult[]>('sync_all', { repoPath, pull });
-      if (pull) setResults(res);
+      const res = await invoke<SyncReport>('sync_all', { repoPath, pull });
+      if (pull) setResults(res.results);
+      setError(res.warning);
       await onDone();
     } catch (err: any) {
       setError(err?.toString() || 'Sync failed');

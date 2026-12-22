@@ -76,7 +76,9 @@ pub struct CommitInfo {
 
 // Last commit for each HEAD in one `git log` (works for detached HEADs too).
 pub fn commits(repo_path: &str, shas: &[String]) -> HashMap<String, CommitInfo> {
-    let shas: Vec<&str> = shas.iter().map(String::as_str).filter(|s| !s.is_empty()).collect();
+    // A branch with no commits yet has an all-zero HEAD, which would fail the
+    // whole `git log`.
+    let shas: Vec<&str> = shas.iter().map(String::as_str).filter(|s| s.chars().any(|c| c != '0')).collect();
     if shas.is_empty() {
         return HashMap::new();
     }
@@ -111,6 +113,8 @@ pub struct PrInfo {
     // passing, failing or pending; None when there are no checks (or it
     // isn't open, since checks are only fetched for open PRs).
     pub checks: Option<String>,
+    // The PR branch's last commit; for a merged PR, what was merged.
+    pub head_sha: String,
 }
 
 #[derive(Serialize, Debug)]
@@ -161,7 +165,7 @@ fn pull_requests(repo_path: &str) -> Option<HashMap<String, PrInfo>> {
         let all = s.spawn(|| {
             gh_json(repo_path, &[
                 "pr", "list", "--state", "all", "--limit", "200",
-                "--json", "number,headRefName,state,isDraft,url,reviewDecision,isCrossRepository",
+                "--json", "number,headRefName,state,isDraft,url,reviewDecision,isCrossRepository,headRefOid",
             ])
         });
         let open = s.spawn(|| {
@@ -198,6 +202,7 @@ fn pull_requests(repo_path: &str) -> Option<HashMap<String, PrInfo>> {
             url: text("url"),
             review,
             checks: checks.get(&number).cloned().flatten(),
+            head_sha: text("headRefOid"),
         });
     }
     Some(prs)
@@ -309,7 +314,8 @@ mod tests {
         assert_eq!(branches["feat"], BranchRef::default(), "tracking develop isn't an upstream of its own");
 
         let head = run_git_cmd(r, &["rev-parse", "HEAD"]).unwrap();
-        let c = &commits(r, &[head.clone()])[&head];
+        // The zeros are a worktree on a branch with no commits yet.
+        let c = &commits(r, &[head.clone(), "0".repeat(40)])[&head];
         assert_eq!((c.subject.as_str(), c.author.as_str()), ("unpushed: fix the thing", "Ada"));
         assert!(c.time_ms > 1_600_000_000_000);
 

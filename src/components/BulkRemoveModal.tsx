@@ -47,15 +47,10 @@ export const BulkRemoveModal: React.FC<Props> = ({ repoPath, worktrees, homeDir,
   const removeAll = async () => {
     setRunning(true);
     const results: Record<string, Outcome> = {};
-    // Folders already deleted outside git: one prune clears every such entry.
-    let pruneError: unknown = null;
-    if (chosen.some((w) => w.missing)) {
-      await invoke('prune_worktrees', { repoPath }).catch((err) => (pruneError = err ?? 'Prune failed'));
-    }
     for (const wt of chosen) {
       try {
-        if (!wt.missing) await invoke('delete_worktree', { repoPath, worktreePath: wt.path, force: !wt.is_clean });
-        else if (pruneError) throw pruneError;
+        // For a missing folder this just drops git's record of it.
+        await invoke('delete_worktree', { repoPath, worktreePath: wt.path, force: !wt.is_clean });
       } catch (err: any) {
         results[wt.path] = { ok: false, message: err?.toString() || 'Failed to remove worktree' };
         setOutcomes({ ...results });
@@ -77,7 +72,12 @@ export const BulkRemoveModal: React.FC<Props> = ({ repoPath, worktrees, homeDir,
       }
       if (deleteRemote && remoteDeletable(wt)) {
         try {
-          await invoke('delete_remote_branch', { repoPath, remote: wt.upstream_remote, branch: wt.branch });
+          await invoke('delete_remote_branch', {
+            repoPath,
+            remote: wt.upstream_remote,
+            branch: wt.branch,
+            mergedSha: wt.pr?.headSha ?? '',
+          });
           message += `; deleted ${wt.upstream_remote}/${wt.branch}`;
         } catch (err: any) {
           message += `; remote branch kept: ${err?.toString() || 'could not delete it'}`;
@@ -171,7 +171,8 @@ export const BulkRemoveModal: React.FC<Props> = ({ repoPath, worktrees, homeDir,
                   Also delete {remoteChosen} merged branch{remoteChosen === 1 ? '' : 'es'} on the remote
                 </label>
                 <span className="form-help">
-                  Only branches whose pull request was merged. This deletes them on GitHub for everyone.
+                  Only branches whose pull request was merged, and not ones with newer commits. This deletes them on GitHub for
+                  everyone.
                 </span>
               </>
             )}

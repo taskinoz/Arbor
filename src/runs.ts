@@ -14,6 +14,7 @@ export type RunStatus =
 
 export interface Run {
   id: string;
+  repoPath: string;
   worktreePath: string;
   label: string;
   command: string;
@@ -25,30 +26,53 @@ export interface Run {
 // Keep each log bounded so a chatty command can't grow it without limit.
 const MAX_OUTPUT = 200_000;
 
+// Every state change redraws the app, so output is collected and added in
+// batches rather than per chunk.
+const FLUSH_MS = 100;
+
 // Most tools emit no colour when piped, but some force it.
 const ANSI = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
 const clean = (text: string) => text.replace(ANSI, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 
 export const useRuns = () => {
   const [runs, setRuns] = useState<Record<string, Run>>({});
-  const runsRef = useRef(runs);
-  runsRef.current = runs;
+  const pending = useRef(new Map<string, string>());
+  const flushTimer = useRef<number | undefined>(undefined);
+  // Runs the user stopped: some shells exit with a code of their own then.
+  const stopping = useRef(new Set<string>());
 
   const update = (id: string, change: (run: Run) => Partial<Run>) =>
     setRuns((prev) => (prev[id] ? { ...prev, [id]: { ...prev[id], ...change(prev[id]) } } : prev));
 
+  const flush = () => {
+    window.clearTimeout(flushTimer.current);
+    flushTimer.current = undefined;
+    for (const [id, text] of pending.current) {
+      update(id, (run) => {
+        const next = run.output + clean(text);
+        return { output: next.length > MAX_OUTPUT ? `[earlier output trimmed]\n${next.slice(-MAX_OUTPUT)}` : next };
+      });
+    }
+    pending.current.clear();
+  };
+
   useEffect(() => {
     const unlisteners: Array<Promise<() => void>> = [
-      listen<{ runId: string; text: string }>('command-output', (e) =>
-        update(e.payload.runId, (run) => {
-          const next = run.output + clean(e.payload.text);
-          return { output: next.length > MAX_OUTPUT ? `[earlier output trimmed]\n${next.slice(-MAX_OUTPUT)}` : next };
-        })
-      ),
+      listen<{ runId: string; text: string }>('command-output', (e) => {
+        const { runId, text } = e.payload;
+        pending.current.set(runId, (pending.current.get(runId) ?? '') + text);
+        flushTimer.current ??= window.setTimeout(flush, FLUSH_MS);
+      }),
       listen<{ runId: string; code: number | null; error: string | null }>('command-exit', (e) => {
-        const { code, error } = e.payload;
-        update(e.payload.runId, () => ({
-          status: error ? { kind: 'error', message: error } : code === null ? { kind: 'stopped' } : { kind: 'exited', code },
+        const { runId, code, error } = e.payload;
+        flush();
+        const stopped = stopping.current.delete(runId);
+        update(runId, () => ({
+          status: error
+            ? { kind: 'error', message: error }
+            : code === null || stopped
+            ? { kind: 'stopped' }
+            : { kind: 'exited', code },
         }));
       }),
     ];
@@ -59,7 +83,7 @@ export const useRuns = () => {
     const id = crypto.randomUUID();
     setRuns((prev) => ({
       ...prev,
-      [id]: { id, worktreePath, label, command, output: `$ ${command}\n`, status: { kind: 'running' }, startedAt: Date.now() },
+      [id]: { id, repoPath, worktreePath, label, command, output: `$ ${command}\n`, status: { kind: 'running' }, startedAt: Date.now() },
     }));
     try {
       await invoke('run_command', { repoPath, worktreePath, command, runId: id });
@@ -69,7 +93,10 @@ export const useRuns = () => {
     return id;
   };
 
-  const stop = (id: string) => invoke('stop_command', { runId: id }).catch(() => {});
+  const stop = (id: string) => {
+    stopping.current.add(id);
+    return invoke('stop_command', { runId: id }).catch(() => {});
+  };
 
   // Forget a finished run (its log goes with it).
   const dismiss = (id: string) =>
